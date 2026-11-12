@@ -32,3 +32,24 @@ add_executable(http_bench
 )
 
 target_link_libraries(http_bench PRIVATE Threads::Threads)
+
+include(CTest)
+if (BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME socket_regressions_poll
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/socket_regressions.py $<TARGET_FILE:http_server>)
+        set_tests_properties(socket_regressions_poll PROPERTIES ENVIRONMENT "SERVER_ARGS=--backend poll")
+        add_test(NAME socket_regressions_poll_threads
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/socket_regressions.py $<TARGET_FILE:http_server>)
+        set_tests_properties(socket_regressions_poll_threads PROPERTIES ENVIRONMENT "SERVER_ARGS=--backend poll --threads 4")
+        if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_test(NAME socket_regressions_epoll
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/socket_regressions.py $<TARGET_FILE:http_server>)
+            set_tests_properties(socket_regressions_epoll PROPERTIES ENVIRONMENT "SERVER_ARGS=--backend epoll")
+            add_test(NAME socket_regressions_epoll_threads
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/socket_regressions.py $<TARGET_FILE:http_server>)
+            set_tests_properties(socket_regressions_epoll_threads PROPERTIES ENVIRONMENT "SERVER_ARGS=--backend epoll --threads 4")
+        endif()
+    endif()
+endif()
