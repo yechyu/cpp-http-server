@@ -1,4 +1,5 @@
 #include <arpa/inet.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -21,12 +22,15 @@ struct Config {
     int requests = 100000;
     int concurrency = 4;
     int pipelineDepth = 32;
+    bool sampleLatency = false;
+    int idleConnections = 0;  // keep-alive connections held open but silent during the run
 };
 
 struct WorkerResult {
     int attempted = 0;
     int success = 0;
     int failed = 0;
+    std::vector<double> responseMicroseconds;
 };
 
 void setTcpNoDelay(int fd) {
@@ -121,6 +125,11 @@ WorkerResult runWorker(const Config& config, int requestsForWorker) {
     result.attempted = requestsForWorker;
 
     const int fd = connectTo(config.host, config.port);
+    struct CloseSocket {
+        int fd;
+        ~CloseSocket() { close(fd); }
+    } socketOwner{fd};
+    if (config.sampleLatency) result.responseMicroseconds.reserve(requestsForWorker);
 
     const std::string request =
         "GET " + config.path + " HTTP/1.1\r\n"
@@ -141,17 +150,24 @@ WorkerResult runWorker(const Config& config, int requestsForWorker) {
             burst += request;
         }
 
+        const auto batchStart = config.sampleLatency
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
         try {
             sendAll(fd, burst);
         } catch (...) {
             result.failed += requestsForWorker - completed;
-            close(fd);
             return result;
         }
 
         for (int i = 0; i < batch; ++i) {
             if (readOneResponse(fd, responseBuffer)) {
                 ++result.success;
+                if (config.sampleLatency) {
+                    const auto elapsed = std::chrono::steady_clock::now() - batchStart;
+                    result.responseMicroseconds.push_back(
+                        std::chrono::duration<double, std::micro>(elapsed).count());
+                }
             } else {
                 ++result.failed;
             }
@@ -159,25 +175,60 @@ WorkerResult runWorker(const Config& config, int requestsForWorker) {
         }
     }
 
-    close(fd);
     return result;
 }
 
 Config parseArgs(int argc, char** argv) {
     Config config;
-
-    if (argc >= 2) config.host = argv[1];
-    if (argc >= 3) config.port = std::stoi(argv[2]);
-    if (argc >= 4) config.path = argv[3];
-    if (argc >= 5) config.requests = std::stoi(argv[4]);
-    if (argc >= 6) config.concurrency = std::stoi(argv[5]);
-    if (argc >= 7) config.pipelineDepth = std::stoi(argv[6]);
+    int positional = 0;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--latency") { config.sampleLatency = true; continue; }
+        if (arg == "--idle") {
+            if (i + 1 >= argc) throw std::invalid_argument("--idle needs a count");
+            config.idleConnections = std::stoi(argv[++i]);
+            continue;
+        }
+        switch (++positional) {
+            case 1: config.host = arg; break;
+            case 2: config.port = std::stoi(arg); break;
+            case 3: config.path = arg; break;
+            case 4: config.requests = std::stoi(arg); break;
+            case 5: config.concurrency = std::stoi(arg); break;
+            case 6: config.pipelineDepth = std::stoi(arg); break;
+            default: throw std::invalid_argument("too many arguments");
+        }
+    }
 
     if (config.requests <= 0) throw std::invalid_argument("requests must be positive");
     if (config.concurrency <= 0) throw std::invalid_argument("concurrency must be positive");
+    if (config.concurrency > config.requests) throw std::invalid_argument("concurrency must not exceed requests");
     if (config.pipelineDepth <= 0) throw std::invalid_argument("pipeline depth must be positive");
+    if (config.idleConnections < 0) throw std::invalid_argument("idle connection count must not be negative");
 
     return config;
+}
+
+// Opens keep-alive connections that each complete one request, so the server
+// has accepted and is tracking them, then stay silent for the measured run.
+std::vector<int> openIdleConnections(const Config& config) {
+    std::vector<int> fds;
+    fds.reserve(static_cast<std::size_t>(config.idleConnections));
+    const std::string request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+    for (int i = 0; i < config.idleConnections; ++i) {
+        const int fd = connectTo(config.host, config.port);
+        fds.push_back(fd);
+        sendAll(fd, request);
+        std::string response;
+        char buffer[4096];
+        while (response.find("\r\n\r\n") == std::string::npos || response.find("}\n") == std::string::npos) {
+            const ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
+            if (n <= 0) throw std::runtime_error("idle connection setup failed");
+            response.append(buffer, static_cast<std::size_t>(n));
+        }
+        if (response.rfind("HTTP/1.1 200", 0) != 0) throw std::runtime_error("idle connection got a non-200 response");
+    }
+    return fds;
 }
 
 } // namespace
@@ -185,10 +236,13 @@ Config parseArgs(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         const Config config = parseArgs(argc, argv);
+        const std::vector<int> idle = openIdleConnections(config);
 
         std::vector<std::thread> threads;
         std::vector<WorkerResult> results(static_cast<std::size_t>(config.concurrency));
 
+        std::atomic<int> ready{0};
+        std::atomic<bool> begin{false};
         const auto start = std::chrono::steady_clock::now();
 
         for (int i = 0; i < config.concurrency; ++i) {
@@ -197,9 +251,22 @@ int main(int argc, char** argv) {
             const int workerRequests = base + extra;
 
             threads.emplace_back([&, i, workerRequests] {
-                results[static_cast<std::size_t>(i)] = runWorker(config, workerRequests);
+                ready.fetch_add(1);
+                while (!begin.load()) std::this_thread::yield();
+                try {
+                    results[static_cast<std::size_t>(i)] = runWorker(config, workerRequests);
+                } catch (...) {
+                    // A worker failure must be counted instead of terminating
+                    // the whole process from an exception escaping the thread.
+                    auto& result = results[static_cast<std::size_t>(i)];
+                    result.attempted = workerRequests;
+                    result.failed = workerRequests;
+                }
             });
         }
+
+        while (ready.load() != config.concurrency) std::this_thread::yield();
+        begin.store(true);
 
         for (auto& thread : threads) {
             thread.join();
@@ -223,8 +290,26 @@ int main(int argc, char** argv) {
         std::cout << "Failed: " << failed << '\n';
         std::cout << "Concurrency: " << config.concurrency << '\n';
         std::cout << "Pipeline depth: " << config.pipelineDepth << '\n';
+        std::cout << "Idle connections: " << idle.size() << '\n';
         std::cout << "Elapsed: " << seconds << " s\n";
         std::cout << "Throughput: " << static_cast<double>(success) / seconds << " req/sec\n";
+
+        if (config.sampleLatency) {
+            std::vector<double> samples;
+            samples.reserve(success);
+            for (const auto& result : results) {
+                samples.insert(samples.end(), result.responseMicroseconds.begin(), result.responseMicroseconds.end());
+            }
+            std::sort(samples.begin(), samples.end());
+            std::cout << "Latency samples: " << samples.size() << '\n';
+            if (!samples.empty()) {
+                const auto p50 = (samples.size() * 50 + 99) / 100 - 1;
+                const auto p99 = (samples.size() * 99 + 99) / 100 - 1;
+                std::cout << "P50 batch-start response latency: " << samples[p50] << " us\n"
+                          << "P99 batch-start response latency: " << samples[p99] << " us\n";
+            }
+        }
+        if (failed > 0) return 1;
 
     } catch (const std::exception& ex) {
         std::cerr << "benchmark error: " << ex.what() << '\n';
